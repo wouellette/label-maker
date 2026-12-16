@@ -65,7 +65,14 @@ def make_labels(dest_folder, zoom, country, classes, ml_type, bounding_box, spar
         Other properties from CLI config passed as keywords to other utility functions
     """
 
-    for ctr_idx, ctr in enumerate(country):
+    global tile_results
+    tile_results = {}
+    all_tile_results = {}
+
+    for ctr in country:
+        # The callback writes into this country-local mapping. Merge after
+        # filling its empty tiles so overlapping country coverage is retained.
+        tile_results = {}
         mbtiles_file = op.join(dest_folder, '{}.mbtiles'.format(ctr))
         mbtiles_file_zoomed = op.join(dest_folder, '{}-z{!s}.mbtiles'.format(ctr, zoom))
 
@@ -95,89 +102,92 @@ def make_labels(dest_folder, zoom, country, classes, ml_type, bounding_box, spar
         empty_label = _create_empty_label(ml_type, classes)
         for tile in tiles(*bounding_box, [zoom]):
             index = '-'.join([str(i) for i in tile])
-            global tile_results
             if tile_results.get(index) is None:
                 tile_results[index] = empty_label
 
-        # Print a summary of the labels
-        _tile_results_summary(ml_type, classes)
+        for tile, label in tile_results.items():
+            if tile in all_tile_results:
+                all_tile_results[tile] = _merge_tile_labels(all_tile_results[tile], label, ml_type)
+            else:
+                all_tile_results[tile] = label.copy()
 
-        # If the --sparse flag is provided, limit the total background tiles to write
-        if sparse:
-            pos_examples, neg_examples = [], []
-            for k in tile_results.keys():
-                # if we don't match any class, this is a negative example
-                if not sum([class_match(ml_type, tile_results[k], i + 1) for i, c in enumerate(classes)]):
-                    neg_examples.append(k)
-                else:
-                    pos_examples.append(k)
+    tile_results = all_tile_results
+    _tile_results_summary(ml_type, classes)
 
-            # Choose random subset of negative examples
-            n_neg_ex = int(kwargs['background_ratio'] * len(pos_examples))
-            neg_examples = np.random.choice(neg_examples, n_neg_ex, replace=False).tolist()
+    # If the --sparse flag is provided, limit the total background tiles to write
+    if sparse:
+        pos_examples, neg_examples = [], []
+        for k in tile_results.keys():
+            # if we don't match any class, this is a negative example
+            if not sum([class_match(ml_type, tile_results[k], i + 1) for i, c in enumerate(classes)]):
+                neg_examples.append(k)
+            else:
+                pos_examples.append(k)
 
-            tile_results = {k: tile_results.get(k) for k in pos_examples + neg_examples}
-            print('Using sparse mode; subselected {} background tiles'.format(n_neg_ex))
+        # Choose random subset of negative examples
+        n_neg_ex = int(kwargs['background_ratio'] * len(pos_examples))
+        neg_examples = np.random.choice(neg_examples, n_neg_ex, replace=False).tolist()
 
-        # write out labels as numpy arrays
-        labels_file = op.join(dest_folder, 'labels.npz')
-        print('Writing out labels to {}'.format(labels_file))
-        np.savez(labels_file, **tile_results)
+        tile_results = {k: tile_results.get(k) for k in pos_examples + neg_examples}
+        print('Using sparse mode; subselected {} background tiles'.format(n_neg_ex))
 
-        # write out labels as GeoJSON or PNG
-        if ml_type == 'classification':
-            features = []
-            if ctr_idx == 0:
-                label_area = np.zeros((len(list(tile_results.values())[0]), len(tile_results), len(country)), dtype=float)
-                label_bool = np.zeros((len(list(tile_results.values())[0]), len(tile_results), len(country)), dtype=bool)
-            for i, (tile, label) in enumerate(tile_results.items()):
-                label_bool[:, i, ctr_idx] = np.asarray([bool(l) for l in label])
-                label_area[:, i, ctr_idx] = np.asarray([float(l) for l in label])
-                # if there are no classes, activate the background
-                if ctr == country[-1]:
-                    if all(v == 0 for v in label_bool[:, i, ctr_idx]):
-                        label_bool[0, i, ctr_idx] = 1
-                    feat = feature(Tile(*[int(t) for t in tile.split('-')]))
-                    features.append(Feature(geometry=feat['geometry'],
-                                            properties=dict(feat_id=str(tile),
-                                                            label=np.any(label_bool[:, i, :], axis=1).astype(int).tolist(),
-                                                            label_area=np.sum(label_area[:, i, :], axis=1).tolist())))
-            if ctr == country[-1]:
-                json.dump(fc(features), open(op.join(dest_folder, 'classification.geojson'), 'w'))
-        elif ml_type == 'object-detection':
-            label_folder = op.join(dest_folder, 'labels')
-            if not op.isdir(label_folder):
-                makedirs(label_folder)
-            for tile, label in tile_results.items():
-                # if we have at least one bounding box label
-                if bool(label.shape[0]):
-                    label_file = '{}.png'.format(tile)
-                    img = Image.new('RGB', (256, 256))
-                    draw = ImageDraw.Draw(img)
-                    for box in label:
-                        draw.rectangle(((box[0], box[1]), (box[2], box[3])), outline=class_color(box[4]))
-                    print('Writing {}'.format(label_file))
-                    if op.isfile(op.join(label_folder, label_file)):
-                        old_img = Image.open(op.join(label_folder, label_file))
-                        img.paste(old_img)
-                    else:
-                        img.save(op.join(label_folder, label_file))
-        elif ml_type == 'segmentation':
-            label_folder = op.join(dest_folder, 'labels')
-            if not op.isdir(label_folder):
-                makedirs(label_folder)
-            for tile, label in tile_results.items():
-                # if we have any class pixels
-                if np.sum(label):
-                    label_file = '{}.png'.format(tile)
-                    visible_label = np.array([class_color(l) for l in np.nditer(label)]).reshape(256, 256, 3)
-                    img = Image.fromarray(visible_label.astype(np.uint8))
-                    print('Writing {}'.format(label_file))
-                    if op.isfile(op.join(label_folder, label_file)):
-                        old_img = Image.open(op.join(label_folder, label_file))
-                        img.paste(old_img)
-                    else:
-                        img.save(op.join(label_folder, label_file))
+    # write out labels as numpy arrays
+    labels_file = op.join(dest_folder, 'labels.npz')
+    print('Writing out labels to {}'.format(labels_file))
+    np.savez(labels_file, **tile_results)
+
+    # write out labels as GeoJSON or PNG
+    if ml_type == 'classification':
+        features = []
+        for tile, label in tile_results.items():
+            label_bool = np.asarray(label > 0, dtype=bool)
+            # If there are no classes, activate the background.
+            if not np.any(label_bool[1:]):
+                label_bool[0] = 1
+            feat = feature(Tile(*[int(t) for t in tile.split('-')]))
+            features.append(Feature(geometry=feat['geometry'],
+                                    properties=dict(feat_id=str(tile),
+                                                    label=label_bool.astype(int).tolist(),
+                                                    label_area=label.tolist())))
+        json.dump(fc(features), open(op.join(dest_folder, 'classification.geojson'), 'w'))
+    elif ml_type == 'object-detection':
+        label_folder = op.join(dest_folder, 'labels')
+        if not op.isdir(label_folder):
+            makedirs(label_folder)
+        for tile, label in tile_results.items():
+            if bool(label.shape[0]):
+                label_file = '{}.png'.format(tile)
+                img = Image.new('RGB', (256, 256))
+                draw = ImageDraw.Draw(img)
+                for box in label:
+                    draw.rectangle(((box[0], box[1]), (box[2], box[3])), outline=class_color(box[4]))
+                print('Writing {}'.format(label_file))
+                img.save(op.join(label_folder, label_file))
+    elif ml_type == 'segmentation':
+        label_folder = op.join(dest_folder, 'labels')
+        if not op.isdir(label_folder):
+            makedirs(label_folder)
+        for tile, label in tile_results.items():
+            if np.sum(label):
+                label_file = '{}.png'.format(tile)
+                visible_label = np.array([class_color(l) for l in np.nditer(label)]).reshape(256, 256, 3)
+                img = Image.fromarray(visible_label.astype(np.uint8))
+                print('Writing {}'.format(label_file))
+                img.save(op.join(label_folder, label_file))
+
+
+def _merge_tile_labels(existing, incoming, ml_type):
+    """Merge two country labels for the same tile without dropping either."""
+    if ml_type == 'classification':
+        return existing + incoming
+    if ml_type == 'object-detection':
+        return np.concatenate((existing, incoming), axis=0)
+    if ml_type == 'segmentation':
+        merged = existing.copy()
+        incoming_pixels = incoming != 0
+        merged[incoming_pixels] = incoming[incoming_pixels]
+        return merged
+    raise ValueError('Unsupported machine learning type: {}'.format(ml_type))
 
 def _mapper(x, y, z, data, args):
     """Iterate over OSM QA Tiles and return a label for each tile
@@ -217,13 +227,15 @@ def _mapper(x, y, z, data, args):
     if tile['osm']['features']:
         if ml_type == 'classification':
             class_areas = np.zeros(len(classes) + 1)
+            class_filters = [create_filter(cl.get('filter')) for cl in classes]
             for feat in tile['osm']['features']:
-                for i, cl in enumerate(classes):
-                    ff = create_filter(cl.get('filter'))
-                    if ff(feat):
-                        feat['geometry']['coordinates'] = _convert_coordinates(feat['geometry']['coordinates'])
-                        geo = shape(feat['geometry'])
-                        class_areas[i + 1] = geo.area
+                matching_classes = [i for i, ff in enumerate(class_filters) if ff(feat)]
+                if matching_classes:
+                    geometry = dict(feat['geometry'])
+                    geometry['coordinates'] = _convert_coordinates(geometry['coordinates'])
+                    area = shape(geometry).area
+                    for i in matching_classes:
+                        class_areas[i + 1] += area
             return ('{!s}-{!s}-{!s}'.format(x, y, z), class_areas)
         elif ml_type == 'object-detection':
             bboxes = _create_empty_label(ml_type, classes)
